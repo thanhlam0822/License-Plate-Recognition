@@ -1,0 +1,2 @@
+python -m venv lpr-env
+lpr-env\Scripts\activate 
