@@ -19,8 +19,9 @@ MODE = 'VIDEO'
 MODEL_TYPE = 'CNN'
 
 # Đường dẫn đầu vào
-IMAGE_PATH = r"C:\Users\Admin\IdeaProjects\License-Plate-Recognition\test_data\test_image\119.jpg"  # Dùng cho MODE = 'IMAGE'
-VIDEO_PATH = r"C:\Users\Admin\IdeaProjects\lp_dataset\video\test_1.MOV"  # Dùng cho MODE = 'VIDEO'. Điền 0 nếu muốn xài Webcam.
+IMAGE_PATH = r"AQUA2_32665_checkin_2020-10-26-10-5J1mk7OxRh3_jpg.rf.zMsZXwvns9QAl3IWCsCY.jpg"  # Dùng cho MODE = 'IMAGE'
+VIDEO_PATH = r"C:\Users\Admin\IdeaProjects\lp_dataset\video\test_2.mp4"  # Dùng cho MODE = 'VIDEO'. Điền 0 nếu muốn xài Webcam.
+IS_DEBUG = True
 
 # Đường dẫn Models
 YOLO_PATH = "model/yolov8_npose.pt"
@@ -187,17 +188,14 @@ def four_point_transform(image, pts):
 
 
 def process_plate_yolo(img, yolo_pose, yolo_line):
-    """ Hàm này đóng gói toàn bộ quy trình từ ảnh gốc -> ảnh biển số đã căn chỉnh """
     results = yolo_pose(img, verbose=False)
     if len(results[0].boxes) == 0: return []
 
-    plate_imgs = []
-    coords = []
+    plate_results = []
 
     for r in results[0]:
         box = r.boxes.xyxy[0].cpu().numpy().astype(int)
         x1, y1, x2, y2 = box[0], box[1], box[2], box[3]
-        coords.append((x1, y1, x2, y2))
 
         if r.keypoints is not None and r.keypoints.xy.shape[1] == 4:
             kpts = r.keypoints.xy[0].cpu().numpy()
@@ -209,130 +207,129 @@ def process_plate_yolo(img, yolo_pose, yolo_line):
         if h_img == 0 or w_img == 0: continue
 
         line_results = yolo_line(plate_img, conf=0.5, iou=0.4, verbose=False)
-        boxes = [b.cpu().numpy().astype(int) for b in line_results[0].boxes.xyxy] if len(
-            line_results[0].boxes) > 0 else []
-        boxes = [[b[0], b[1], b[2] - b[0], b[3] - b[1]] for b in boxes]
+        boxes = [b.cpu().numpy().astype(int) for b in line_results[0].boxes.xyxy] if len(line_results[0].boxes) > 0 else []
+        boxes = [[b[0], b[1], b[2] - b[0], b[3] - b[1]] for b in boxes] # x, y, w, h
 
-        is_1_line = (w_img / h_img) > 2.2
         lpr_input_img = None
 
         if len(boxes) == 0:
             lpr_input_img = cv2.resize(plate_img, IMG_SIZE, interpolation=cv2.INTER_AREA)
-        elif is_1_line:
-            x_min, y_min = max(0, min(b[0] for b in boxes) - 2), max(0, min(b[1] for b in boxes) - 2)
-            x_max, y_max = min(w_img, max(b[0] + b[2] for b in boxes) + 2), min(h_img,
-                                                                                max(b[1] + b[3] for b in boxes) + 2)
-            clean_1_line = plate_img[y_min:y_max, x_min:x_max]
-            lpr_input_img = cv2.resize(clean_1_line, IMG_SIZE) if clean_1_line.size > 0 else cv2.resize(plate_img,
-                                                                                                        IMG_SIZE)
         else:
-            mid_y = h_img / 2
-            top_boxes = [b for b in boxes if (b[1] + b[3] / 2) <= mid_y]
-            bot_boxes = [b for b in boxes if (b[1] + b[3] / 2) > mid_y]
-            if not top_boxes or not bot_boxes:
-                lpr_input_img = cv2.resize(plate_img, IMG_SIZE, interpolation=cv2.INTER_AREA)
+            # 🌟 CẢI TIẾN 2: THUẬT TOÁN ĐO TÂM Y (Chống bẫy góc chụp)
+            # Tính tọa độ Y của tâm mỗi chữ cái
+            cys = [b[1] + (b[3] / 2) for b in boxes]
+            max_cy, min_cy = max(cys), min(cys)
+            avg_h = sum([b[3] for b in boxes]) / len(boxes)
+
+            # Nếu chênh lệch tâm giữa các chữ nhỏ hơn 70% chiều cao chữ -> Chúng nó nằm trên 1 dòng!
+            is_1_line = (max_cy - min_cy) < (avg_h * 0.7)
+
+            if is_1_line:
+                # Ép Crop nguyên dòng
+                x_min, y_min = max(0, min(b[0] for b in boxes) - 2), max(0, min(b[1] for b in boxes) - 2)
+                x_max, y_max = min(w_img, max(b[0] + b[2] for b in boxes) + 2), min(h_img, max(b[1] + b[3] for b in boxes) + 2)
+                clean_1_line = plate_img[y_min:y_max, x_min:x_max]
+                lpr_input_img = cv2.resize(clean_1_line, IMG_SIZE) if clean_1_line.size > 0 else cv2.resize(plate_img, IMG_SIZE)
             else:
-                tx_min, ty_min = max(0, min(b[0] for b in top_boxes) - 2), max(0, min(b[1] for b in top_boxes) - 2)
-                tx_max, ty_max = min(w_img, max(b[0] + b[2] for b in top_boxes) + 2), min(h_img, max(
-                    b[1] + b[3] for b in top_boxes) + 2)
-                top_line = plate_img[ty_min:ty_max, tx_min:tx_max]
+                # Biển 2 dòng chuẩn
+                mid_y = h_img / 2
+                top_boxes = [b for b in boxes if (b[1] + b[3] / 2) <= mid_y]
+                bot_boxes = [b for b in boxes if (b[1] + b[3] / 2) > mid_y]
 
-                bx_min, by_min = max(0, min(b[0] for b in bot_boxes) - 2), max(0, min(b[1] for b in bot_boxes) - 2)
-                bx_max, by_max = min(w_img, max(b[0] + b[2] for b in bot_boxes) + 2), min(h_img, max(
-                    b[1] + b[3] for b in bot_boxes) + 2)
-                bot_line = plate_img[by_min:by_max, bx_min:bx_max]
-
-                if top_line.size > 0 and bot_line.size > 0:
-                    bot_line_resized = cv2.resize(bot_line, (
-                    int(bot_line.shape[1] * top_line.shape[0] / bot_line.shape[0]), top_line.shape[0]))
-                    stitched = np.hstack((top_line, bot_line_resized))
-                    lpr_input_img = cv2.resize(stitched, IMG_SIZE, interpolation=cv2.INTER_AREA)
-                else:
+                if not top_boxes or not bot_boxes:
                     lpr_input_img = cv2.resize(plate_img, IMG_SIZE, interpolation=cv2.INTER_AREA)
+                else:
+                    top_boxes.sort(key=lambda x: x[0])
+                    bot_boxes.sort(key=lambda x: x[0])
 
-        plate_imgs.append(lpr_input_img)
+                    tx_min, ty_min = max(0, min(b[0] for b in top_boxes) - 2), max(0, min(b[1] for b in top_boxes) - 2)
+                    tx_max, ty_max = min(w_img, max(b[0] + b[2] for b in top_boxes) + 2), min(h_img, max(b[1] + b[3] for b in top_boxes) + 2)
+                    top_line = plate_img[ty_min:ty_max, tx_min:tx_max]
 
-    return list(zip(plate_imgs, coords))
+                    bx_min, by_min = max(0, min(b[0] for b in bot_boxes) - 2), max(0, min(b[1] for b in bot_boxes) - 2)
+                    bx_max, by_max = min(w_img, max(b[0] + b[2] for b in bot_boxes) + 2), min(h_img, max(b[1] + b[3] for b in bot_boxes) + 2)
+                    bot_line = plate_img[by_min:by_max, bx_min:bx_max]
+
+                    if top_line.size > 0 and bot_line.size > 0:
+                        bot_line_resized = cv2.resize(bot_line, (int(bot_line.shape[1] * top_line.shape[0] / bot_line.shape[0]), top_line.shape[0]))
+                        stitched = np.hstack((top_line, bot_line_resized))
+                        lpr_input_img = cv2.resize(stitched, IMG_SIZE, interpolation=cv2.INTER_AREA)
+                    else:
+                        lpr_input_img = cv2.resize(plate_img, IMG_SIZE, interpolation=cv2.INTER_AREA)
+
+        plate_results.append({
+            'lpr_input': lpr_input_img,
+            'coords': (x1, y1, x2, y2),
+            'raw_plate': plate_img
+        })
+
+    return plate_results
 
 
 # ==========================================
 # 4. CÁC HÀM THỰC THI CHÍNH
 # ==========================================
 def run_image_pipeline(img_path, model, yolo_pose, yolo_line):
-    print(f"\n🖼️ Chế độ: ẢNH TĨNH | Model: {MODEL_TYPE}")
     img = cv2.imread(img_path)
-    if img is None:
-        print("❌ Lỗi: Không đọc được ảnh.")
-        return
+    if img is None: return
 
-    start_total = time.time()
     plate_data = process_plate_yolo(img, yolo_pose, yolo_line)
 
-    for plate_img, (x1, y1, x2, y2) in plate_data:
-        img_tensor = plate_img.astype('float32') - 127.5
+    for i, data in enumerate(plate_data):
+        lpr_img = data['lpr_input']
+        x1, y1, x2, y2 = data['coords']
+
+        # Chạy Model LPR
+        img_tensor = lpr_img.astype('float32') - 127.5
         img_tensor *= 0.0078125
         img_tensor = torch.from_numpy(np.transpose(img_tensor, (2, 0, 1))).unsqueeze(0).to(DEVICE)
 
         with torch.no_grad():
-            raw_pred = decode(model(img_tensor))
-            final_pred = correct_plate_rules(raw_pred)
+            final_pred = correct_plate_rules(decode(model(img_tensor)))
 
+        # Vẽ lên ảnh chính
         cv2.rectangle(img, (x1, y1), (x2, y2), (0, 255, 0), 2)
         cv2.putText(img, final_pred, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 0), 2)
-        print(f"✅ Biển số: {final_pred}")
 
-    print(f"⏱️ Tổng thời gian: {(time.time() - start_total) * 1000:.1f}ms")
-    cv2.namedWindow("Result", cv2.WINDOW_NORMAL)
-    cv2.resizeWindow("Result", 1280, 720)
+        # Chế độ DEBUG
+        if IS_DEBUG:
+            debug_view = cv2.resize(lpr_img, (300, 80))  # Phóng to ảnh input của LPR để nhìn cho rõ
+            cv2.imshow(f"Debug_LPR_Input_{i}", debug_view)
+            cv2.imshow(f"Debug_Raw_Plate_{i}", data['raw_plate'])
+
     cv2.imshow("Result", img)
     cv2.waitKey(0)
     cv2.destroyAllWindows()
 
 
 def run_video_pipeline(video_path, model, yolo_pose, yolo_line):
-    print(f"\n🎥 Chế độ: REAL-TIME VIDEO | Model: {MODEL_TYPE}")
     cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        print("❌ Lỗi: Không thể mở video/camera.")
-        return
-
-    fps_start_time = 0
-    fps = 0
-    cv2.namedWindow("LPR Real-time", cv2.WINDOW_NORMAL)
-    cv2.resizeWindow("LPR Real-time", 1280, 720)
     while cap.isOpened():
         ret, frame = cap.read()
         if not ret: break
 
         plate_data = process_plate_yolo(frame, yolo_pose, yolo_line)
 
-        for plate_img, (x1, y1, x2, y2) in plate_data:
-            img_tensor = plate_img.astype('float32') - 127.5
+        for i, data in enumerate(plate_data):
+            lpr_img = data['lpr_input']
+            x1, y1, x2, y2 = data['coords']
+
+            img_tensor = lpr_img.astype('float32') - 127.5
             img_tensor *= 0.0078125
             img_tensor = torch.from_numpy(np.transpose(img_tensor, (2, 0, 1))).unsqueeze(0).to(DEVICE)
 
             with torch.no_grad():
-                raw_pred = decode(model(img_tensor))
-                final_pred = correct_plate_rules(raw_pred)
+                final_pred = correct_plate_rules(decode(model(img_tensor)))
 
             cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
-            # Thêm nền đen cho chữ dễ đọc
-            cv2.rectangle(frame, (x1, y1 - 30), (x1 + len(final_pred) * 15, y1), (0, 0, 0), -1)
             cv2.putText(frame, final_pred, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
 
-        # Tính FPS
-        fps_end_time = time.time()
-        time_diff = fps_end_time - fps_start_time
-        fps = 1 / time_diff if time_diff > 0 else 0
-        fps_start_time = fps_end_time
-
-        cv2.putText(frame, f"FPS: {fps:.1f} | Model: {MODEL_TYPE}", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1,
-                    (0, 255, 255), 2)
+            if IS_DEBUG and i == 0:  # Chỉ show biển đầu tiên cho đỡ lag video
+                debug_res = cv2.resize(lpr_img, (200, 50))
+                cv2.imshow("LPR_Input_Debug", debug_res)
 
         cv2.imshow("LPR Real-time", frame)
-        if cv2.waitKey(1) & 0xFF == ord('q'):
-            break
-
+        if cv2.waitKey(1) & 0xFF == ord('q'): break
     cap.release()
     cv2.destroyAllWindows()
 
