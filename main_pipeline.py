@@ -1,364 +1,336 @@
+import os
 import cv2
-import numpy as np
-import time
+import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import numpy as np
 import warnings
+from PIL import Image
+from torchvision import transforms
+import torchvision.models as models
 from ultralytics import YOLO
 
-warnings.filterwarnings("ignore", category=UserWarning)
+warnings.filterwarnings("ignore")
 
 # ==========================================
-# 1. CẤU HÌNH PIPELINE (ĐIỀU KHIỂN LUỒNG)
+# 1. CẤU HÌNH ĐƯỜNG DẪN & THAM SỐ
 # ==========================================
-# 🌟 CHỌN CHẾ ĐỘ CHẠY: 'IMAGE' hoặc 'VIDEO'
-MODE = 'VIDEO'
+YOLO_WEIGHTS_PATH = "model/yolov11/best.pt"
+OCR_WEIGHTS_PATH = "model/yolov11/best_e2e_large.pth"
 
-# 🌟 CHỌN MÔ HÌNH: 'CNN' hoặc 'TRANSFORMER'
-MODEL_TYPE = 'CNN'
-
-# Đường dẫn đầu vào
-IMAGE_PATH = r"AQUA2_32665_checkin_2020-10-26-10-5J1mk7OxRh3_jpg.rf.zMsZXwvns9QAl3IWCsCY.jpg"  # Dùng cho MODE = 'IMAGE'
-VIDEO_PATH = r"C:\Users\Admin\IdeaProjects\lp_dataset\video\test_2.mp4"  # Dùng cho MODE = 'VIDEO'. Điền 0 nếu muốn xài Webcam.
-IS_DEBUG = True
-
-# Đường dẫn Models
-YOLO_PATH = "model/yolov8_npose.pt"
-YOLO_LINE_PATH = "model/lpr_line_detect.pt"
-LPR_CNN_PATH = "model/lprnet_smart_flatten_best.pth"
-LPR_VIT_PATH = "model/lprnet_transformer_smart_best.pth"
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+torch.backends.cudnn.benchmark = True
 
 CHARS = "0123456789ABCDEFGHKLMNPSTUVXYZ"
-CLASS_NUM = len(CHARS) + 1
-BLANK_IDX = len(CHARS)
-IMG_SIZE = (94, 24)
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+PAD_TOKEN = "<PAD>"
+SOS_TOKEN = "<SOS>"
+EOS_TOKEN = "<EOS>"
+
+VOCAB = [PAD_TOKEN, SOS_TOKEN, EOS_TOKEN] + list(CHARS)
+CHAR2IDX = {char: idx for idx, char in enumerate(VOCAB)}
+IDX2CHAR = {idx: char for idx, char in enumerate(VOCAB)}
+NUM_CLASSES = len(VOCAB)
+
+PAD_IDX = CHAR2IDX[PAD_TOKEN]
+SOS_IDX = CHAR2IDX[SOS_TOKEN]
+EOS_IDX = CHAR2IDX[EOS_TOKEN]
+MAX_LEN = 15
+BEAM_WIDTH = 3
 
 
 # ==========================================
-# 2. KHAI BÁO 2 KIẾN TRÚC TỐT NHẤT (SMART FLATTEN)
+# 2. KIẾN TRÚC MẠNG CUSTOM OCR
 # ==========================================
-class SmallBasicBlock(nn.Module):
-    def __init__(self, ch_in, ch_out):
-        super(SmallBasicBlock, self).__init__()
-        self.block = nn.Sequential(
-            nn.Conv2d(ch_in, ch_out // 4, kernel_size=1), nn.ReLU(),
-            nn.Conv2d(ch_out // 4, ch_out // 4, kernel_size=(3, 1), padding=(1, 0)), nn.ReLU(),
-            nn.Conv2d(ch_out // 4, ch_out // 4, kernel_size=(1, 3), padding=(0, 1)), nn.ReLU(),
-            nn.Conv2d(ch_out // 4, ch_out, kernel_size=1),
-        )
-
-    def forward(self, x): return self.block(x)
-
-
-class STNet_CNN(nn.Module):
-    def __init__(self):
-        super(STNet_CNN, self).__init__()
-        self.localization = nn.Sequential(
-            nn.Conv2d(3, 32, kernel_size=3), nn.MaxPool2d(2, stride=2), nn.ReLU(True),
-            nn.Conv2d(32, 32, kernel_size=5), nn.MaxPool2d(2, stride=2), nn.ReLU(True)
-        )
-        self.hidden_size = 32 * 3 * 21
-        self.fc_loc = nn.Sequential(nn.Linear(self.hidden_size, 32), nn.ReLU(True), nn.Linear(32, 6))
-        self.fc_loc[2].weight.data.zero_()
-        self.fc_loc[2].bias.data.copy_(torch.tensor([1, 0, 0, 0, 1, 0], dtype=torch.float))
+class TruePositionalEncoding2D(nn.Module):
+    def __init__(self, d_model, height=16, width=16):
+        super(TruePositionalEncoding2D, self).__init__()
+        pe = torch.zeros(height, width, d_model)
+        d_half = d_model // 2
+        div_term = torch.exp(torch.arange(0, d_half, 2).float() * (-math.log(10000.0) / d_half))
+        pos_y = torch.arange(0, height).unsqueeze(1)
+        pe_y = torch.zeros(height, d_half)
+        pe_y[:, 0::2] = torch.sin(pos_y * div_term)
+        pe_y[:, 1::2] = torch.cos(pos_y * div_term)
+        pos_x = torch.arange(0, width).unsqueeze(1)
+        pe_x = torch.zeros(width, d_half)
+        pe_x[:, 0::2] = torch.sin(pos_x * div_term)
+        pe_x[:, 1::2] = torch.cos(pos_x * div_term)
+        for i in range(height):
+            for j in range(width):
+                pe[i, j, :d_half] = pe_y[i]
+                pe[i, j, d_half:] = pe_x[j]
+        self.register_buffer('pe', pe.view(1, height * width, d_model))
 
     def forward(self, x):
-        xs = self.localization(x)
-        xs = xs.view(-1, self.hidden_size)
-        theta = self.fc_loc(xs).view(-1, 2, 3)
-        grid = F.affine_grid(theta, x.size(), align_corners=True)
-        return F.grid_sample(x, grid, align_corners=True)
+        return x + self.pe[:, :x.size(1), :]
 
 
-class STNet_ViT(nn.Module):
-    def __init__(self):
-        super(STNet_ViT, self).__init__()
-        self.localization = nn.Sequential(
-            nn.Conv2d(3, 32, kernel_size=3, padding=1), nn.MaxPool2d(2, stride=2), nn.ReLU(True),
-            nn.Conv2d(32, 32, kernel_size=5, padding=2), nn.MaxPool2d(2, stride=2), nn.ReLU(True)
+class E2E_AttentionOCR_Large(nn.Module):
+    def __init__(self, num_chars, hidden_dim=256):
+        super(E2E_AttentionOCR_Large, self).__init__()
+        mobilenet = models.mobilenet_v3_large(weights=models.MobileNet_V3_Large_Weights.DEFAULT)
+        self.features = mobilenet.features
+        for m in self.features[13].modules():
+            if isinstance(m, nn.Conv2d):
+                if m.stride == (2, 2) or m.stride == 2: m.stride = 1
+        self.cnn_proj = nn.Linear(960, hidden_dim)
+        self.pos_encoder = TruePositionalEncoding2D(hidden_dim, height=16, width=16)
+        self.tgt_embedding = nn.Embedding(num_chars, hidden_dim)
+        self.tgt_pos_encoder = nn.Parameter(torch.randn(1, MAX_LEN + 2, hidden_dim))
+        self.transformer = nn.Transformer(
+            d_model=hidden_dim, nhead=8, num_encoder_layers=4, num_decoder_layers=4,
+            dim_feedforward=512, dropout=0.2, batch_first=True
         )
-        self.hidden_size = 32 * 6 * 23
-        self.fc_loc = nn.Sequential(nn.Linear(self.hidden_size, 32), nn.ReLU(True), nn.Linear(32, 6))
-        self.fc_loc[2].weight.data.zero_()
-        self.fc_loc[2].bias.data.copy_(torch.tensor([1, 0, 0, 0, 1, 0], dtype=torch.float))
+        self.fc_out = nn.Linear(hidden_dim, num_chars)
 
-    def forward(self, x):
-        xs = self.localization(x)
-        xs = xs.view(xs.size(0), -1)
-        theta = self.fc_loc(xs).view(-1, 2, 3)
-        grid = F.affine_grid(theta, x.size(), align_corners=True)
-        return F.grid_sample(x, grid, align_corners=True)
+    def generate_square_subsequent_mask(self, sz):
+        mask = (torch.triu(torch.ones(sz, sz)) == 1).transpose(0, 1)
+        return mask.float().masked_fill(mask == 0, float('-inf')).masked_fill(mask == 1, float(0.0))
 
+    def forward(self, src_img, tgt_seq):
+        features = self.features(src_img)
+        batch_size, channels, h, w = features.size()
+        features = features.view(batch_size, channels, h * w).permute(0, 2, 1)
+        src = self.pos_encoder(self.cnn_proj(features))
+        tgt = self.tgt_embedding(tgt_seq) + self.tgt_pos_encoder[:, :tgt_seq.size(1), :]
+        tgt_mask = self.generate_square_subsequent_mask(tgt.size(1)).to(src_img.device)
+        output = self.transformer(src, tgt, tgt_mask=tgt_mask, tgt_key_padding_mask=(tgt_seq == PAD_IDX))
+        return self.fc_out(output)
 
-# --- M3: CNN SMART FLATTEN ---
-class LPRNet_CNN_SmartFlatten(nn.Module):
-    def __init__(self, class_num, dropout_rate=0.5):
-        super(LPRNet_CNN_SmartFlatten, self).__init__()
-        self.stn = STNet_CNN()
-        self.backbone = nn.Sequential(
-            nn.Conv2d(3, 64, 3, 1), nn.BatchNorm2d(64), nn.ReLU(), nn.MaxPool2d(3, 1),
-            SmallBasicBlock(64, 128), nn.BatchNorm2d(128), nn.ReLU(), nn.MaxPool2d(3, (2, 1)),
-            SmallBasicBlock(128, 256), nn.BatchNorm2d(256), nn.ReLU(),
-            SmallBasicBlock(256, 256), nn.BatchNorm2d(256), nn.ReLU(), nn.MaxPool2d(3, (2, 1))
-        )
-        self.channel_compressor = nn.Conv1d(1024, 256, 1)
-        self.classifier = nn.Conv1d(256, class_num, 1)
+    def encode(self, src_img):
+        # Chạy CNN 1 lần duy nhất cho mỗi khung hình
+        features = self.features(src_img)
+        batch_size, channels, h, w = features.size()
+        features = features.view(batch_size, channels, h * w).permute(0, 2, 1)
+        src = self.pos_encoder(self.cnn_proj(features))
+        # Lấy bộ nhớ đặc trưng từ Transformer Encoder
+        return self.transformer.encoder(src)
 
-    def forward(self, x):
-        x = self.stn(x)
-        cnn_feat = self.backbone(x)
-        B, C, H, W = cnn_feat.size()
-        smart_flatten = cnn_feat.view(B, C * H, W)
-        compressed_feat = F.relu(self.channel_compressor(smart_flatten))
-        return self.classifier(compressed_feat)
-
-
-# --- M4: TRANSFORMER SMART FLATTEN ---
-class LPRNet_Transformer_SmartFlatten(nn.Module):
-    def __init__(self, class_num, dropout_rate=0.1):
-        super(LPRNet_Transformer_SmartFlatten, self).__init__()
-        self.stn = STNet_ViT()
-        self.backbone = nn.Sequential(
-            nn.Conv2d(3, 64, 3, 1, padding=1), nn.BatchNorm2d(64), nn.ReLU(), nn.MaxPool2d(3, 1, padding=1),
-            SmallBasicBlock(64, 128), nn.BatchNorm2d(128), nn.ReLU(), nn.MaxPool2d(3, (2, 1), padding=(1, 0)),
-            SmallBasicBlock(128, 256), nn.BatchNorm2d(256), nn.ReLU(), nn.MaxPool2d(3, (2, 1), padding=(1, 0))
-        )
-        self.channel_compressor = nn.Conv1d(1536, 256, 1)
-        encoder_layer = nn.TransformerEncoderLayer(256, 8, 512, dropout_rate, 'gelu')
-        self.transformer_encoder = nn.TransformerEncoder(encoder_layer, 3)
-        self.fc = nn.Linear(256, class_num)
-
-    def forward(self, x):
-        x = self.stn(x)
-        cnn_feat = self.backbone(x)
-        B, C, H, W = cnn_feat.size()
-        smart_flatten = cnn_feat.view(B, C * H, W)
-        compressed_feat = F.relu(self.channel_compressor(smart_flatten))
-        transformer_input = compressed_feat.permute(2, 0, 1)
-        transformer_output = self.transformer_encoder(transformer_input)
-        return self.fc(transformer_output.permute(1, 0, 2)).permute(0, 2, 1)
+    def decode(self, memory, tgt_seq):
+        # Bộ giải mã chạy nhẹ nhàng bằng memory đã tính
+        tgt = self.tgt_embedding(tgt_seq) + self.tgt_pos_encoder[:, :tgt_seq.size(1), :]
+        tgt_mask = self.generate_square_subsequent_mask(tgt.size(1)).to(tgt_seq.device)
+        output = self.transformer.decoder(tgt, memory, tgt_mask=tgt_mask)
+        return self.fc_out(output)
 
 
 # ==========================================
-# 3. CÁC HÀM TIỆN ÍCH (DECODE, REGEX, CROP)
+# 3. TIỀN XỬ LÝ & HẬU XỬ LÝ
 # ==========================================
-def decode(logits):
-    predicts = logits.argmax(1).cpu().numpy()[0]
-    char_list = []
-    for i in range(len(predicts)):
-        if predicts[i] != BLANK_IDX and (i == 0 or predicts[i] != predicts[i - 1]):
-            char_list.append(CHARS[predicts[i]])
-    return "".join(char_list)
+class LetterboxPadding(object):
+    def __init__(self, target_size=256):
+        self.target_size = target_size
+
+    def __call__(self, img):
+        w, h = img.size
+        scale = self.target_size / max(w, h)
+        new_w, new_h = int(w * scale), int(h * scale)
+        img = img.resize((new_w, new_h), Image.Resampling.BILINEAR)
+        new_img = Image.new("RGB", (self.target_size, self.target_size), (0, 0, 0))
+        new_img.paste(img, ((self.target_size - new_w) // 2, (self.target_size - new_h) // 2))
+        return new_img
+
+
+ocr_transform = transforms.Compose([
+    LetterboxPadding(target_size=256),
+    transforms.ToTensor(),
+    transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+])
+
+
+def order_points(pts):
+    # Khởi tạo ma trận chứa 4 điểm theo thứ tự chuẩn: [TL, TR, BR, BL]
+    rect = np.zeros((4, 2), dtype="float32")
+
+    # Bước 1: Sắp xếp 4 điểm theo trục X (từ trái qua phải)
+    xSorted = pts[np.argsort(pts[:, 0]), :]
+
+    # Bước 2: Tách ra 2 điểm ngoài cùng bên trái và 2 điểm bên phải
+    leftMost = xSorted[:2, :]
+    rightMost = xSorted[2:, :]
+
+    # Bước 3: Sắp xếp 2 điểm bên trái theo trục Y (từ trên xuống dưới)
+    # Điểm y nhỏ hơn là Top-Left, y lớn hơn là Bottom-Left
+    leftMost = leftMost[np.argsort(leftMost[:, 1]), :]
+    (tl, bl) = leftMost
+
+    # Bước 4: Tương tự với 2 điểm bên phải để tìm Top-Right và Bottom-Right
+    rightMost = rightMost[np.argsort(rightMost[:, 1]), :]
+    (tr, br) = rightMost
+
+    rect[0] = tl
+    rect[1] = tr
+    rect[2] = br
+    rect[3] = bl
+
+    return rect
+
+
+def warp_perspective_plate(image, polygon_points):
+    rect = order_points(polygon_points)
+    (tl, tr, br, bl) = rect
+    width = max(int(np.linalg.norm(br - bl)), int(np.linalg.norm(tr - tl)))
+    height = max(int(np.linalg.norm(tr - br)), int(np.linalg.norm(tl - bl)))
+    dst = np.array([[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]], dtype="float32")
+    M = cv2.getPerspectiveTransform(rect, dst)
+    return cv2.warpPerspective(image, M, (width, height))
 
 
 def correct_plate_rules(ai_text):
+    # --- ĐOẠN CẦN THÊM ĐỂ FIX ẢO GIÁC BIỂN 1 DÒNG ---
+    # Nếu dài 9 ký tự, có mã tỉnh (chữ ở index 2) và bị dư số ở index 3
+    if len(ai_text) == 9 and ai_text[2].isalpha() and ai_text[3].isdigit():
+        ai_text = ai_text[:3] + ai_text[4:]
+
+    # Nếu chuỗi quá ngắn hoặc quá dài, trả về nguyên bản
     if len(ai_text) < 7 or len(ai_text) > 8: return ai_text
+
     char_to_num = {'B': '8', 'D': '0', 'Z': '2', 'S': '5', 'T': '1', 'G': '6', 'A': '4', 'E': '3', 'O': '0'}
     num_to_char = {'8': 'B', '0': 'D', '2': 'Z', '5': 'S', '1': 'T', '6': 'G', '4': 'A', '3': 'E'}
+
     corrected = list(ai_text)
     for i in range(2):
         if corrected[i] in char_to_num: corrected[i] = char_to_num[corrected[i]]
     if corrected[2] in num_to_char: corrected[2] = num_to_char[corrected[2]]
     for i in range(len(corrected) - 4, len(corrected)):
         if corrected[i] in char_to_num: corrected[i] = char_to_num[corrected[i]]
+
     return "".join(corrected)
 
 
-def order_points(pts):
-    rect = np.zeros((4, 2), dtype="float32")
-    s = pts.sum(axis=1)
-    rect[0], rect[2] = pts[np.argmin(s)], pts[np.argmax(s)]
-    diff = np.diff(pts, axis=1)
-    rect[1], rect[3] = pts[np.argmin(diff)], pts[np.argmax(diff)]
-    return rect
+@torch.inference_mode()
+def beam_search_decode(model, image_tensor, beam_width=3):
+    with torch.autocast(device_type='cuda', dtype=torch.float16):
+        # Tính đặc trưng ảnh ĐÚNG 1 LẦN
+        memory = model.encode(image_tensor)
 
-
-def four_point_transform(image, pts):
-    rect = order_points(pts)
-    (tl, tr, br, bl) = rect
-    maxWidth = max(int(np.sqrt(((br[0] - bl[0]) ** 2) + ((br[1] - bl[1]) ** 2))),
-                   int(np.sqrt(((tr[0] - tl[0]) ** 2) + ((tr[1] - tl[1]) ** 2))))
-    maxHeight = max(int(np.sqrt(((tr[0] - br[0]) ** 2) + ((tr[1] - br[1]) ** 2))),
-                    int(np.sqrt(((tl[0] - bl[0]) ** 2) + ((tl[1] - bl[1]) ** 2))))
-    dst = np.array([[0, 0], [maxWidth - 1, 0], [maxWidth - 1, maxHeight - 1], [0, maxHeight - 1]], dtype="float32")
-    M = cv2.getPerspectiveTransform(rect, dst)
-    return cv2.warpPerspective(image, M, (maxWidth, maxHeight))
-
-
-def process_plate_yolo(img, yolo_pose, yolo_line):
-    results = yolo_pose(img, verbose=False)
-    if len(results[0].boxes) == 0: return []
-
-    plate_results = []
-
-    for r in results[0]:
-        box = r.boxes.xyxy[0].cpu().numpy().astype(int)
-        x1, y1, x2, y2 = box[0], box[1], box[2], box[3]
-
-        if r.keypoints is not None and r.keypoints.xy.shape[1] == 4:
-            kpts = r.keypoints.xy[0].cpu().numpy()
-            plate_img = four_point_transform(img, kpts)
-        else:
-            plate_img = img[y1:y2, x1:x2]
-
-        h_img, w_img = plate_img.shape[:2]
-        if h_img == 0 or w_img == 0: continue
-
-        line_results = yolo_line(plate_img, conf=0.5, iou=0.4, verbose=False)
-        boxes = [b.cpu().numpy().astype(int) for b in line_results[0].boxes.xyxy] if len(line_results[0].boxes) > 0 else []
-        boxes = [[b[0], b[1], b[2] - b[0], b[3] - b[1]] for b in boxes] # x, y, w, h
-
-        lpr_input_img = None
-
-        if len(boxes) == 0:
-            lpr_input_img = cv2.resize(plate_img, IMG_SIZE, interpolation=cv2.INTER_AREA)
-        else:
-            # 🌟 CẢI TIẾN 2: THUẬT TOÁN ĐO TÂM Y (Chống bẫy góc chụp)
-            # Tính tọa độ Y của tâm mỗi chữ cái
-            cys = [b[1] + (b[3] / 2) for b in boxes]
-            max_cy, min_cy = max(cys), min(cys)
-            avg_h = sum([b[3] for b in boxes]) / len(boxes)
-
-            # Nếu chênh lệch tâm giữa các chữ nhỏ hơn 70% chiều cao chữ -> Chúng nó nằm trên 1 dòng!
-            is_1_line = (max_cy - min_cy) < (avg_h * 0.7)
-
-            if is_1_line:
-                # Ép Crop nguyên dòng
-                x_min, y_min = max(0, min(b[0] for b in boxes) - 2), max(0, min(b[1] for b in boxes) - 2)
-                x_max, y_max = min(w_img, max(b[0] + b[2] for b in boxes) + 2), min(h_img, max(b[1] + b[3] for b in boxes) + 2)
-                clean_1_line = plate_img[y_min:y_max, x_min:x_max]
-                lpr_input_img = cv2.resize(clean_1_line, IMG_SIZE) if clean_1_line.size > 0 else cv2.resize(plate_img, IMG_SIZE)
-            else:
-                # Biển 2 dòng chuẩn
-                mid_y = h_img / 2
-                top_boxes = [b for b in boxes if (b[1] + b[3] / 2) <= mid_y]
-                bot_boxes = [b for b in boxes if (b[1] + b[3] / 2) > mid_y]
-
-                if not top_boxes or not bot_boxes:
-                    lpr_input_img = cv2.resize(plate_img, IMG_SIZE, interpolation=cv2.INTER_AREA)
-                else:
-                    top_boxes.sort(key=lambda x: x[0])
-                    bot_boxes.sort(key=lambda x: x[0])
-
-                    tx_min, ty_min = max(0, min(b[0] for b in top_boxes) - 2), max(0, min(b[1] for b in top_boxes) - 2)
-                    tx_max, ty_max = min(w_img, max(b[0] + b[2] for b in top_boxes) + 2), min(h_img, max(b[1] + b[3] for b in top_boxes) + 2)
-                    top_line = plate_img[ty_min:ty_max, tx_min:tx_max]
-
-                    bx_min, by_min = max(0, min(b[0] for b in bot_boxes) - 2), max(0, min(b[1] for b in bot_boxes) - 2)
-                    bx_max, by_max = min(w_img, max(b[0] + b[2] for b in bot_boxes) + 2), min(h_img, max(b[1] + b[3] for b in bot_boxes) + 2)
-                    bot_line = plate_img[by_min:by_max, bx_min:bx_max]
-
-                    if top_line.size > 0 and bot_line.size > 0:
-                        bot_line_resized = cv2.resize(bot_line, (int(bot_line.shape[1] * top_line.shape[0] / bot_line.shape[0]), top_line.shape[0]))
-                        stitched = np.hstack((top_line, bot_line_resized))
-                        lpr_input_img = cv2.resize(stitched, IMG_SIZE, interpolation=cv2.INTER_AREA)
-                    else:
-                        lpr_input_img = cv2.resize(plate_img, IMG_SIZE, interpolation=cv2.INTER_AREA)
-
-        plate_results.append({
-            'lpr_input': lpr_input_img,
-            'coords': (x1, y1, x2, y2),
-            'raw_plate': plate_img
-        })
-
-    return plate_results
+        seq = torch.tensor([[SOS_IDX]], dtype=torch.long, device=DEVICE)
+        beams = [(seq, 0.0)]
+        for _ in range(MAX_LEN):
+            new_beams = []
+            for s, score in beams:
+                if s[0, -1].item() == EOS_IDX:
+                    new_beams.append((s, score))
+                    continue
+                # CHỈ GỌI DECODE TRONG VÒNG LẶP
+                logits = model.decode(memory, s)
+                log_probs = F.log_softmax(logits[:, -1, :], dim=-1)
+                topk_probs, topk_idx = torch.topk(log_probs, beam_width, dim=-1)
+                for i in range(beam_width):
+                    new_seq = torch.cat([s, topk_idx[0, i].unsqueeze(0).unsqueeze(0)], dim=1)
+                    new_beams.append((new_seq, score + topk_probs[0, i].item()))
+            beams = sorted(new_beams, key=lambda x: x[1], reverse=True)[:beam_width]
+            if all(b[0][0, -1].item() == EOS_IDX for b in beams): break
+        return beams[0][0]
 
 
 # ==========================================
-# 4. CÁC HÀM THỰC THI CHÍNH
-# ==========================================
-def run_image_pipeline(img_path, model, yolo_pose, yolo_line):
-    img = cv2.imread(img_path)
-    if img is None: return
-
-    plate_data = process_plate_yolo(img, yolo_pose, yolo_line)
-
-    for i, data in enumerate(plate_data):
-        lpr_img = data['lpr_input']
-        x1, y1, x2, y2 = data['coords']
-
-        # Chạy Model LPR
-        img_tensor = lpr_img.astype('float32') - 127.5
-        img_tensor *= 0.0078125
-        img_tensor = torch.from_numpy(np.transpose(img_tensor, (2, 0, 1))).unsqueeze(0).to(DEVICE)
-
-        with torch.no_grad():
-            final_pred = correct_plate_rules(decode(model(img_tensor)))
-
-        # Vẽ lên ảnh chính
-        cv2.rectangle(img, (x1, y1), (x2, y2), (0, 255, 0), 2)
-        cv2.putText(img, final_pred, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 0), 2)
-
-        # Chế độ DEBUG
-        if IS_DEBUG:
-            debug_view = cv2.resize(lpr_img, (300, 80))  # Phóng to ảnh input của LPR để nhìn cho rõ
-            cv2.imshow(f"Debug_LPR_Input_{i}", debug_view)
-            cv2.imshow(f"Debug_Raw_Plate_{i}", data['raw_plate'])
-
-    cv2.imshow("Result", img)
-    cv2.waitKey(0)
-    cv2.destroyAllWindows()
-
-
-def run_video_pipeline(video_path, model, yolo_pose, yolo_line):
-    cap = cv2.VideoCapture(video_path)
-    while cap.isOpened():
-        ret, frame = cap.read()
-        if not ret: break
-
-        plate_data = process_plate_yolo(frame, yolo_pose, yolo_line)
-
-        for i, data in enumerate(plate_data):
-            lpr_img = data['lpr_input']
-            x1, y1, x2, y2 = data['coords']
-
-            img_tensor = lpr_img.astype('float32') - 127.5
-            img_tensor *= 0.0078125
-            img_tensor = torch.from_numpy(np.transpose(img_tensor, (2, 0, 1))).unsqueeze(0).to(DEVICE)
-
-            with torch.no_grad():
-                final_pred = correct_plate_rules(decode(model(img_tensor)))
-
-            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
-            cv2.putText(frame, final_pred, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
-
-            if IS_DEBUG and i == 0:  # Chỉ show biển đầu tiên cho đỡ lag video
-                debug_res = cv2.resize(lpr_img, (200, 50))
-                cv2.imshow("LPR_Input_Debug", debug_res)
-
-        cv2.imshow("LPR Real-time", frame)
-        if cv2.waitKey(1) & 0xFF == ord('q'): break
-    cap.release()
-    cv2.destroyAllWindows()
-
-
-# ==========================================
-# 5. KHỞI CHẠY HỆ THỐNG
+# 4. CHẠY PIPELINE TRỰC TIẾP TỪ CAMERA
 # ==========================================
 if __name__ == "__main__":
-    print("🚀 Đang khởi động hệ thống...")
+    print("🚀 Đang tải mô hình AI...")
+    yolo_model = YOLO(YOLO_WEIGHTS_PATH)
+    ocr_model = E2E_AttentionOCR_Large(num_chars=NUM_CLASSES).to(DEVICE)
+    ocr_model.load_state_dict(torch.load(OCR_WEIGHTS_PATH, map_location=DEVICE, weights_only=True))
+    ocr_model.eval()
+    print("✅ Sẵn sàng!")
 
-    yolo_pose = YOLO(YOLO_PATH)
-    yolo_line = YOLO(YOLO_LINE_PATH)
+    # ---------------------------------------------------------
+    # CHỌN NGUỒN VIDEO
+    # ---------------------------------------------------------
+    # 1. Để dùng Webcam Laptop:
+    video_source = 0
 
-    if MODEL_TYPE == 'CNN':
-        model = LPRNet_CNN_SmartFlatten(CLASS_NUM).to(DEVICE)
-        model_path = LPR_CNN_PATH
-    else:
-        model = LPRNet_Transformer_SmartFlatten(CLASS_NUM).to(DEVICE)
-        model_path = LPR_VIT_PATH
+    # 2. Để dùng Camera Tapo C200 (Bỏ comment dòng dưới và nhập đúng thông tin):
+    # video_source = "rtsp://admin:matkhau123@192.168.1.100:554/stream1"
 
-    state_dict = torch.load(model_path, map_location=DEVICE)
-    model.load_state_dict({k[7:] if k.startswith('module.') else k: v for k, v in state_dict.items()})
-    model.eval()
+    cap = cv2.VideoCapture(video_source)
 
-    print("✅ Đã nạp thành công bộ tứ YOLO + LPRNet!")
+    if not cap.isOpened():
+        print("❌ Không thể kết nối tới Camera. Vui lòng kiểm tra lại cấu hình!")
+        exit()
 
-    if MODE == 'IMAGE':
-        run_image_pipeline(IMAGE_PATH, model, yolo_pose, yolo_line)
-    elif MODE == 'VIDEO':
-        run_video_pipeline(VIDEO_PATH, model, yolo_pose, yolo_line)
-    else:
-        print("❌ MODE không hợp lệ. Chọn 'IMAGE' hoặc 'VIDEO'.")
+    print("🎥 Bắt đầu truyền phát luồng video... (Nhấn 'q' để thoát)")
+
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            print("⚠️ Mất tín hiệu từ Camera.")
+            break
+
+        # Resize lại khung hình nếu nó quá to (để tránh giật lag khi show lên màn hình)
+        # Giữ lại frame gốc để xử lý AI cho nét, chỉ dùng frame_display để vẽ
+        frame_display = frame.copy()
+        img_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+        # 1. CHẠY YOLO TÌM BIỂN SỐ
+        results = yolo_model(img_rgb, verbose=False)
+
+        if results and results[0].masks:
+            # Nếu có nhiều biển số trong 1 khung hình, ta lặp qua từng biển
+            masks = results[0].masks.xy
+            for polygon in masks:
+                if len(polygon) < 3: continue  # Bỏ qua nhiễu
+
+                contour = np.array(polygon, dtype=np.int32)
+                box_float = None
+
+                # Quét tìm chính xác 4 đỉnh thực sự của biển số (kể cả khi bị xô lệch thành hình thang)
+                for eps in np.linspace(0.01, 0.1, 10):
+                    epsilon = eps * cv2.arcLength(contour, True)
+                    approx = cv2.approxPolyDP(contour, epsilon, True)
+                    if len(approx) == 4:
+                        box_float = approx.reshape(4, 2).astype(np.float32)
+                        break
+
+                # Nếu YOLO cắt mask quá nhiễu, không nặn ra được 4 góc thì mới dùng minAreaRect làm dự phòng
+                if box_float is None:
+                    rect = cv2.minAreaRect(contour)
+                    box_float = cv2.boxPoints(rect)
+
+                # Ép về int32 và giữ nguyên tên biến 'box' để các dòng code vẽ (cv2.polylines) bên dưới không bị lỗi
+                box = np.int32(box_float)
+                try:
+                    # 2. CẮT VÀ NẮN BIỂN SỐ
+                    warped_plate = warp_perspective_plate(img_rgb, box)
+
+                    # 3. CHẠY OCR
+                    pil_img = Image.fromarray(warped_plate)
+                    tensor_img = ocr_transform(pil_img).unsqueeze(0).to(DEVICE)
+
+                    best_seq_tensor = beam_search_decode(ocr_model, tensor_img, beam_width=BEAM_WIDTH)
+                    pred_seq = best_seq_tensor.cpu().numpy()[0]
+                    raw_custom = "".join(
+                        [IDX2CHAR[idx] for idx in pred_seq[1:] if idx not in (SOS_IDX, PAD_IDX, EOS_IDX)])
+                    final_text = correct_plate_rules(raw_custom)
+
+                    # 4. VẼ LÊN KHUNG HÌNH (Bounding Box + Text)
+                    cv2.polylines(frame_display, [box], isClosed=True, color=(0, 255, 0), thickness=2)
+
+                    # Lấy tọa độ góc trên cùng để in chữ
+                    text_x = min([p[0] for p in box])
+                    text_y = min([p[1] for p in box]) - 10
+
+                    # Vẽ nền đen cho chữ dễ đọc
+                    (w, h), _ = cv2.getTextSize(final_text, cv2.FONT_HERSHEY_SIMPLEX, 1, 2)
+                    cv2.rectangle(frame_display, (text_x, text_y - h - 5), (text_x + w, text_y + 5), (0, 0, 0), -1)
+
+                    # In kết quả OCR màu xanh lam sáng
+                    cv2.putText(frame_display, final_text, (text_x, text_y), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 0),
+                                2, cv2.LINE_AA)
+
+                except Exception as e:
+                    # Bỏ qua lỗi nắn ảnh (nếu ma trận bị suy biến)
+                    pass
+
+        # Hiển thị kết quả Real-time
+        cv2.imshow("Live LPR Pipeline (YOLO + Transformer 2D)", frame_display)
+
+        # Nhấn phím 'q' để thoát
+        if cv2.waitKey(1) & 0xFF == ord('q'):
+            break
+
+    # Dọn dẹp bộ nhớ sau khi tắt
+    cap.release()
+    cv2.destroyAllWindows()
