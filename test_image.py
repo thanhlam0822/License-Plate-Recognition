@@ -1,14 +1,14 @@
-import os
 import cv2
 import math
+import numpy as np
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import numpy as np
+import torchvision.models as models
 import warnings
 from PIL import Image
 from torchvision import transforms
-import torchvision.models as models
 from ultralytics import YOLO
 
 warnings.filterwarnings("ignore")
@@ -163,11 +163,6 @@ def warp_perspective_plate(image, polygon_points):
 
 
 def correct_plate_rules(ai_text):
-    # --- THÊM ĐOẠN NÀY ĐỂ FIX ẢO GIÁC BIỂN 1 DÒNG ---
-    # Nếu dài 9 ký tự, có mã tỉnh (chữ ở index 2) và bị dư số ở index 3
-    if len(ai_text) == 9 and ai_text[2].isalpha() and ai_text[3].isdigit():
-        ai_text = ai_text[:3] + ai_text[4:]
-
     # Nếu chuỗi quá ngắn hoặc quá dài, trả về nguyên bản
     if len(ai_text) < 7 or len(ai_text) > 8: return ai_text
     char_to_num = {'B': '8', 'D': '0', 'Z': '2', 'S': '5', 'T': '1', 'G': '6', 'A': '4', 'E': '3', 'O': '0'}
@@ -243,8 +238,9 @@ def beam_search_decode(model, image_tensor, beam_width=3):
             if all(b[0][0, -1].item() == EOS_IDX for b in beams): break
         return beams[0][0]
 
+
 def main():
-    INPUT_PATH = "test_data/test_image/1.jpg"
+    INPUT_PATH = "test_data/test_image/21.png"
     print("🚀 Đang tải mô hình AI vào bộ nhớ...")
     try:
         yolo_model = YOLO(YOLO_WEIGHTS_PATH)

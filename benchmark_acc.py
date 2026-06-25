@@ -22,7 +22,7 @@ logging.getLogger("ppocr").setLevel(logging.ERROR)
 # ==========================================
 # 1. CẤU HÌNH ĐƯỜNG DẪN & TỪ ĐIỂN
 # ==========================================
-TEST_DIR = r"C:\Users\Admin\IdeaProjects\lp_dataset\Dataset_Benchmark_EndToEnd\Hard_Geometry"
+TEST_DIR = r"C:\Users\Admin\IdeaProjects\lp_dataset\Dataset_Benchmark_EndToEnd\Easy"
 
 YOLO_WEIGHTS_PATH = "model/yolov11/best.pt"
 OCR_WEIGHTS_PATH = "model/yolov11/best_e2e_large.pth"
@@ -48,7 +48,7 @@ BEAM_WIDTH = 3
 
 
 # ==========================================
-# 2. KIẾN TRÚC MẠNG CUSTOM OCR (TRUE 2D TRANSFORMER)
+# 2. KIẾN TRÚC MẠNG CUSTOM OCR (CHUẨN TỪ TEST_IMAGE)
 # ==========================================
 class TruePositionalEncoding2D(nn.Module):
     def __init__(self, d_model, height=16, width=16):
@@ -134,7 +134,6 @@ class LetterboxPadding(object):
         new_img = Image.new("RGB", (self.target_size, self.target_size), (0, 0, 0))
         new_img.paste(img, ((self.target_size - new_w) // 2, (self.target_size - new_h) // 2))
         return new_img
-
 
 ocr_transform = transforms.Compose([
     LetterboxPadding(target_size=256),
@@ -253,7 +252,6 @@ if __name__ == "__main__":
             yolo_miss_count += 1
             continue
 
-        # Lấy Mask và bẻ phẳng ảnh bằng thuật toán Epsilon (True Perspective Fix)
         polygon = results[0].masks.xy[0]
         contour = np.array(polygon, dtype=np.int32)
         box_float = None

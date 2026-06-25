@@ -42,7 +42,7 @@ MAX_LEN = 15
 BEAM_WIDTH = 3
 
 # ==========================================
-# 2. KIẾN TRÚC MẠNG CUSTOM OCR
+# 2. KIẾN TRÚC MẠNG CUSTOM OCR (CHUẨN TỪ TEST_IMAGE)
 # ==========================================
 class TruePositionalEncoding2D(nn.Module):
     def __init__(self, d_model, height=16, width=16):
@@ -63,7 +63,9 @@ class TruePositionalEncoding2D(nn.Module):
                 pe[i, j, :d_half] = pe_y[i]
                 pe[i, j, d_half:] = pe_x[j]
         self.register_buffer('pe', pe.view(1, height * width, d_model))
-    def forward(self, x): return x + self.pe[:, :x.size(1), :]
+
+    def forward(self, x):
+        return x + self.pe[:, :x.size(1), :]
 
 class E2E_AttentionOCR_Large(nn.Module):
     def __init__(self, num_chars, hidden_dim=256):
@@ -77,18 +79,33 @@ class E2E_AttentionOCR_Large(nn.Module):
         self.pos_encoder = TruePositionalEncoding2D(hidden_dim, height=16, width=16)
         self.tgt_embedding = nn.Embedding(num_chars, hidden_dim)
         self.tgt_pos_encoder = nn.Parameter(torch.randn(1, MAX_LEN + 2, hidden_dim))
-        self.transformer = nn.Transformer(d_model=hidden_dim, nhead=8, num_encoder_layers=4, num_decoder_layers=4, dim_feedforward=512, dropout=0.2, batch_first=True)
+        self.transformer = nn.Transformer(
+            d_model=hidden_dim, nhead=8, num_encoder_layers=4, num_decoder_layers=4,
+            dim_feedforward=512, dropout=0.2, batch_first=True
+        )
         self.fc_out = nn.Linear(hidden_dim, num_chars)
 
     def generate_square_subsequent_mask(self, sz):
         mask = (torch.triu(torch.ones(sz, sz)) == 1).transpose(0, 1)
         return mask.float().masked_fill(mask == 0, float('-inf')).masked_fill(mask == 1, float(0.0))
+
+    def forward(self, src_img, tgt_seq):
+        features = self.features(src_img)
+        batch_size, channels, h, w = features.size()
+        features = features.view(batch_size, channels, h * w).permute(0, 2, 1)
+        src = self.pos_encoder(self.cnn_proj(features))
+        tgt = self.tgt_embedding(tgt_seq) + self.tgt_pos_encoder[:, :tgt_seq.size(1), :]
+        tgt_mask = self.generate_square_subsequent_mask(tgt.size(1)).to(src_img.device)
+        output = self.transformer(src, tgt, tgt_mask=tgt_mask, tgt_key_padding_mask=(tgt_seq == PAD_IDX))
+        return self.fc_out(output)
+
     def encode(self, src_img):
         features = self.features(src_img)
         batch_size, channels, h, w = features.size()
         features = features.view(batch_size, channels, h * w).permute(0, 2, 1)
         src = self.pos_encoder(self.cnn_proj(features))
         return self.transformer.encoder(src)
+
     def decode(self, memory, tgt_seq):
         tgt = self.tgt_embedding(tgt_seq) + self.tgt_pos_encoder[:, :tgt_seq.size(1), :]
         tgt_mask = self.generate_square_subsequent_mask(tgt.size(1)).to(tgt_seq.device)
@@ -99,7 +116,8 @@ class E2E_AttentionOCR_Large(nn.Module):
 # 3. HÀM TIỆN ÍCH & TIỀN XỬ LÝ
 # ==========================================
 class LetterboxPadding(object):
-    def __init__(self, target_size=256): self.target_size = target_size
+    def __init__(self, target_size=256):
+        self.target_size = target_size
     def __call__(self, img):
         w, h = img.size
         scale = self.target_size / max(w, h)
@@ -110,7 +128,9 @@ class LetterboxPadding(object):
         return new_img
 
 ocr_transform = transforms.Compose([
-    LetterboxPadding(target_size=256), transforms.ToTensor(), transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+    LetterboxPadding(target_size=256),
+    transforms.ToTensor(),
+    transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
 ])
 
 def order_points(pts):
@@ -206,7 +226,6 @@ if __name__ == "__main__":
                 contour = np.array(polygon, dtype=np.int32)
                 box_float = None
 
-                # Quét epsilon lấy 4 góc
                 for eps in np.linspace(0.01, 0.1, 10):
                     epsilon = eps * cv2.arcLength(contour, True)
                     approx = cv2.approxPolyDP(contour, epsilon, True)
@@ -221,7 +240,6 @@ if __name__ == "__main__":
                 box = np.int32(box_float)
                 warped_plate = warp_perspective_plate(img_rgb, box)
 
-                # Chạy OCR
                 pil_img = Image.fromarray(warped_plate)
                 tensor_img = ocr_transform(pil_img).unsqueeze(0).to(DEVICE)
 
@@ -230,7 +248,6 @@ if __name__ == "__main__":
                 raw_custom = "".join([IDX2CHAR[idx] for idx in pred_seq[1:] if idx not in (SOS_IDX, PAD_IDX, EOS_IDX)])
                 final_text = correct_plate_rules(raw_custom)
 
-                # Hiển thị
                 cv2.polylines(img, [box], isClosed=True, color=(0, 255, 0), thickness=2)
                 text_x = min([p[0] for p in box])
                 text_y = min([p[1] for p in box]) - 10
@@ -245,7 +262,6 @@ if __name__ == "__main__":
                     warped_bgr = cv2.cvtColor(warped_plate, cv2.COLOR_RGB2BGR)
                     cv2.imshow(f"Warped_Plate_{i}", warped_bgr)
 
-        # Scale lại màn hình output nếu ảnh gốc quá to
         max_h = 800
         if img.shape[0] > max_h:
             ratio = max_h / img.shape[0]
